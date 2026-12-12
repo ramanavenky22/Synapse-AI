@@ -17,6 +17,14 @@ env/
 # OS files
 .DS_Store
 
+# Local secrets
+.env
+
+# Documentation and presentation artifacts
+LaTeX/
+docs/
+synapse_ai/presentation/
+
 # Generated outputs / artifacts
 output/
 parsed_single.json

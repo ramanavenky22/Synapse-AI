@@ -1,0 +1,14 @@
+{
+  "cases": [
+    {
+      "id": "replace-with-case-id",
+      "bug_report": "Describe the known bug and include any available file, symbol, or stack-trace details.",
+      "expected_files": ["src/path/to/expected_faulty_file.py"],
+      "graph": {
+        "nodes": [],
+        "edges": [],
+        "summary": {}
+      }
+    }
+  ]
+}
