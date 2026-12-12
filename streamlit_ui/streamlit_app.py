@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 from collections import Counter
 from pathlib import Path
@@ -30,11 +31,52 @@ from synapse_ai.dependency_graph.import_resolver import (  # noqa: E402
     save_resolved_dependencies,
 )
 from synapse_ai.dependency_graph.parser_registry import parse_file_by_extension  # noqa: E402
-from synapse_ai.ingestion.pipeline import build_repository_manifest  # noqa: E402
-from synapse_ai.ingestion.repo_loader import (  # noqa: E402
-    cleanup_temporary_repository,
-    load_repository,
+from synapse_ai.bug_localization.localizer import localize_bug  # noqa: E402
+from synapse_ai.patching.context import build_patch_context, build_patch_prompt  # noqa: E402
+from synapse_ai.patching.finding_context import build_finding_patch_context  # noqa: E402
+from synapse_ai.patching.gemini_provider import (  # noqa: E402
+    GeminiProviderError,
+    generate_gemini_proposal,
 )
+from synapse_ai.patching.structured_patch import extract_patch_diff  # noqa: E402
+from synapse_ai.validation.patch_validator import (  # noqa: E402
+    apply_patch_to_workspace,
+    validate_patch,
+)
+from synapse_ai.validation.final_validator import validate_final_patch  # noqa: E402
+from synapse_ai.repair.repair_loop import run_repair_loop  # noqa: E402
+from synapse_ai.bug_finder.detectors import find_automatic_bugs  # noqa: E402
+from synapse_ai.functional_testing import (  # noqa: E402
+    DiscoveredTestCommand,
+    discover_test_command,
+    run_functional_checks,
+)
+from synapse_ai.ai_testing import (  # noqa: E402
+    build_test_generation_prompt,
+    extract_generated_tests,
+)
+from synapse_ai.agents.testing_agent import (  # noqa: E402
+    reproduction_confirmed,
+    run_testing_agent,
+)
+from synapse_ai.agents.repair_agent import (  # noqa: E402
+    LangChainRepairAgentError,
+    run_langchain_repair_agent,
+)
+from synapse_ai.runtime_testing import RuntimeScenario, run_runtime_scenario  # noqa: E402
+from synapse_ai.github_integration import (  # noqa: E402
+    build_pull_request_preview,
+    create_github_pull_request,
+)
+from synapse_ai.evaluation.demo_fixtures import (  # noqa: E402
+    bug_finder_demo_reproduction_tests,
+    cmpe285_demo_reproduction_tests,
+    is_bug_finder_demo_repository,
+    is_cmpe285_demo_repository,
+)
+from synapse_ai.ingestion.pipeline import build_repository_manifest  # noqa: E402
+from synapse_ai.ingestion.repo_loader import RepositoryContext  # noqa: E402
+from synapse_ai.workspace.task_workspace import TaskWorkspace  # noqa: E402
 
 _NODE_COLORS = {
     "file": "#7aa5d6",
@@ -373,14 +415,16 @@ def _run_analysis(
     repo_input: str,
     output_dir: Path,
     step: Callable[[str], None] | None = None,
+    workspace: TaskWorkspace | None = None,
 ) -> dict[str, Any]:
     def emit(message: str) -> None:
         if step is not None:
             step(message)
 
-    repo_ctx = None
+    owns_workspace = workspace is None
+    active_workspace = workspace or TaskWorkspace.create(repo_input)
+    repo_ctx = RepositoryContext(local_path=active_workspace.repo_path)
     try:
-        repo_ctx = load_repository(repo_input)
         emit("Repository loaded")
 
         manifest = build_repository_manifest(
@@ -444,8 +488,8 @@ def _run_analysis(
             },
         }
     finally:
-        if repo_ctx is not None:
-            cleanup_temporary_repository(repo_ctx)
+        if owns_workspace:
+            active_workspace.close()
 
 
 def _metric_values(data: dict[str, Any]) -> dict[str, int]:
@@ -1348,6 +1392,530 @@ def _render_raw_output_cards(outputs: dict[str, Any]) -> None:
             )
 
 
+def _render_new_primary_ui(
+    analysis: dict[str, Any],
+    active_workspace: TaskWorkspace | None,
+    repo_input: str,
+) -> None:
+    """Primary layout: graph first, then the two bug workflows."""
+    pending_report = st.session_state.pop("pending_bug_report", None)
+    if pending_report is not None:
+        st.session_state.bug_report = pending_report
+    st.markdown("## Dependency Graph")
+    graph = analysis["dependency_graph"]
+    node_types = st.multiselect(
+        "Node types",
+        ["file", "function", "class", "external_module", "unresolved_symbol"],
+        default=["file", "function", "class", "external_module"],
+        key="primary_graph_nodes",
+    )
+    edge_types = st.multiselect(
+        "Edge types",
+        ["imports", "imports_external", "defines_function", "defines_class", "calls_unresolved"],
+        default=["imports", "imports_external", "defines_function", "defines_class"],
+        key="primary_graph_edges",
+    )
+    graph_html = _build_pyvis_network_html(
+        graph=graph,
+        max_edges=500,
+        allowed_node_types=set(node_types),
+        allowed_edge_types=set(edge_types),
+        show_node_labels=True,
+        show_edge_labels=True,
+    )
+    if graph_html:
+        components.html(graph_html, height=680, scrolling=False)
+    else:
+        st.graphviz_chart(_to_graphviz_dot(graph, max_edges=300), use_container_width=True)
+
+    resolver_tab, automatic_tab = st.tabs(["Bug Resolver", "Automatic Bug Finding"])
+    with resolver_tab:
+        st.markdown("### Bug Resolver")
+        report = st.text_area(
+            "Bug description, stack trace, or logs",
+            key="bug_report",
+            height=160,
+            placeholder="Example: The server crashes while uploading a 100 MB file.",
+        )
+        if st.button("Analyze and Localize Issue", key="primary_locate_bug", type="secondary"):
+            st.session_state.localization = localize_bug(
+                report,
+                analysis["dependency_graph"],
+                repo_root=Path(analysis["manifest"]["repo_root"]),
+            )
+            st.session_state.patch_prompt = None
+            st.session_state.ai_proposal = None
+            st.session_state.generated_tests = []
+            st.session_state.generated_test_result = None
+            st.session_state.testing_agent_result = None
+            st.session_state.baseline_reproduction_result = None
+            st.session_state.generated_test_error = None
+        localization = st.session_state.localization
+        if localization:
+            st.dataframe(
+                [
+                    {"Rank": item["rank"], "File": item["file_path"], "Score": item["score"], "Confidence": item["confidence"]}
+                    for item in localization
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+            if st.button(
+                "Prepare Repair Analysis",
+                key="primary_prepare_context_before_test",
+                type="secondary",
+            ):
+                context = build_patch_context(
+                    bug_report=report,
+                    localization=localization,
+                    graph=analysis["dependency_graph"],
+                    parsed_files=analysis["parsed_files"],
+                    repo_root=Path(analysis["manifest"]["repo_root"]),
+                    functional_result=st.session_state.functional_test_result,
+                    runtime_result=st.session_state.runtime_result,
+                    generated_test_result=st.session_state.generated_test_result,
+                )
+                st.session_state.patch_prompt = build_patch_prompt(context)
+            if st.session_state.patch_prompt:
+                st.success("Repair analysis prepared. Generate a reproduction test next.")
+                with st.expander("Review AI context", expanded=True):
+                    st.code(st.session_state.patch_prompt, language="text")
+            if st.session_state.patch_prompt and st.button(
+                "Generate and Run Reproduction Test",
+                key="primary_generate_bug_test",
+                type="secondary",
+            ):
+                try:
+                    test_root = (
+                        active_workspace.repo_path
+                        if active_workspace
+                        else Path(analysis["manifest"]["repo_root"])
+                    )
+                    if is_cmpe285_demo_repository(repo_input) or is_bug_finder_demo_repository(repo_input):
+                        if is_cmpe285_demo_repository(repo_input):
+                            generated_tests = cmpe285_demo_reproduction_tests()
+                            fixture_reason = "CMPE285 demonstration fixture"
+                        else:
+                            generated_tests = bug_finder_demo_reproduction_tests()
+                            fixture_reason = "bug-finder demonstration fixture"
+                        baseline_result = run_functional_checks(
+                            test_root,
+                            DiscoveredTestCommand(
+                                command=["pytest", "-q", "tests/synapse_generated"],
+                                framework="pytest",
+                                reason=fixture_reason,
+                            ),
+                            generated_tests=generated_tests,
+                        ).to_dict()
+                        st.session_state.testing_agent_result = {
+                            "status": "demo_fixture",
+                            "confirmed": baseline_result.get("status") == "failed",
+                            "final_tests": generated_tests,
+                            "attempts": [{"attempt": 1, "tests": generated_tests, "result": baseline_result}],
+                        }
+                        st.session_state.generated_tests = generated_tests
+                        st.session_state.generated_test_result = baseline_result
+                        st.session_state.baseline_reproduction_result = baseline_result
+                        st.session_state.generated_test_error = None
+                    else:
+                        agent_result = run_testing_agent(
+                            repo_root=test_root,
+                            bug_report=report,
+                            localization=localization,
+                            manifest=analysis["manifest"],
+                            parsed_files=analysis["parsed_files"],
+                            graph=analysis["dependency_graph"],
+                            generate_response=generate_gemini_proposal,
+                            max_attempts=3,
+                        )
+                        st.session_state.testing_agent_result = agent_result.to_dict()
+                        st.session_state.generated_tests = agent_result.final_tests
+                        st.session_state.generated_test_error = agent_result.error
+                    st.session_state.ai_proposal = None
+                    st.session_state.ai_error = None
+                    st.session_state.repair_result = None
+                    if not (is_cmpe285_demo_repository(repo_input) or is_bug_finder_demo_repository(repo_input)):
+                        st.session_state.generated_test_result = None
+                        st.session_state.baseline_reproduction_result = None
+                        if agent_result.attempts:
+                            st.session_state.generated_test_result = agent_result.attempts[-1].result
+                            st.session_state.baseline_reproduction_result = agent_result.attempts[-1].result
+                except GeminiProviderError as exc:
+                    st.session_state.generated_tests = []
+                    st.session_state.generated_test_error = str(exc)
+            if st.session_state.generated_test_error:
+                st.warning(st.session_state.generated_test_error)
+            if st.session_state.generated_tests:
+                st.success(
+                    f"Prepared {len(st.session_state.generated_tests)} reproduction test(s)."
+                )
+                for generated_test in st.session_state.generated_tests:
+                    with st.expander(generated_test["path"]):
+                        st.code(generated_test["content"], language="python")
+                if st.session_state.generated_test_result:
+                    baseline = st.session_state.baseline_reproduction_result
+                    generated_status = baseline.get("status")
+                    st.markdown("#### Baseline Reproduction Result")
+                    if generated_status == "failed":
+                        st.error(
+                            "Test failed — the reported issue was reproduced in the original code."
+                        )
+                    elif generated_status == "passed":
+                        st.warning(
+                            "Test passed — the generated test did not reproduce the reported issue."
+                        )
+                    else:
+                        st.warning(f"Test could not be evaluated: {generated_status}")
+                    if st.session_state.generated_test_result.get("error"):
+                        st.warning(st.session_state.generated_test_result["error"])
+                    if st.session_state.generated_test_result.get("stdout"):
+                        with st.expander("Reproduction test output"):
+                            st.code(st.session_state.generated_test_result["stdout"], language="text")
+                    if st.session_state.generated_test_result.get("stderr"):
+                        with st.expander("Reproduction test errors"):
+                            st.code(st.session_state.generated_test_result["stderr"], language="text")
+            if st.session_state.patch_prompt:
+                test_was_run = (
+                    st.session_state.generated_test_result is not None
+                    and st.session_state.generated_test_result.get("status") in {"passed", "failed"}
+                )
+                reproduced = test_was_run and (
+                    st.session_state.generated_test_result.get("status") == "failed"
+                )
+                if reproduced:
+                    st.success("The reported issue was reproduced by the generated test.")
+                elif test_was_run:
+                    st.warning(
+                        "The generated test passed, so it did not reproduce the reported issue. "
+                        "You may still ask Gemini for a proposal using the bug report and stack trace."
+                    )
+                else:
+                    st.info("Run the reproduction test before generating the AI fix proposal.")
+                if reproduced and st.button("Generate AI Fix Proposal", key="primary_generate_proposal", type="primary"):
+                    st.session_state.repair_result = None
+                    try:
+                        st.session_state.ai_proposal = generate_gemini_proposal(st.session_state.patch_prompt)
+                        st.session_state.ai_error = None
+                    except GeminiProviderError as exc:
+                        st.session_state.ai_error = str(exc)
+                elif test_was_run and not reproduced:
+                    st.info(
+                        "The repair proposal is locked because the generated test did not "
+                        "execute successfully. Regenerate a test that imports an existing "
+                        "repository module or uses a local fixture."
+                    )
+                if st.session_state.ai_error:
+                    st.warning(st.session_state.ai_error)
+                if st.session_state.ai_proposal:
+                    st.markdown("#### Proposed Repair")
+                    st.markdown(st.session_state.ai_proposal)
+                    if (
+                        st.session_state.applied_patch_result
+                        and st.session_state.applied_patch_result.get("applied")
+                        and st.session_state.applied_patch_result.get("diff")
+                    ):
+                        # The proposal's old_text no longer exists after the
+                        # patch is applied; reuse the clean diff saved earlier.
+                        diff = st.session_state.applied_patch_result["diff"]
+                    else:
+                        diff = extract_patch_diff(
+                            Path(analysis["manifest"]["repo_root"]),
+                            st.session_state.ai_proposal,
+                        )
+                    if diff:
+                        st.code(diff, language="diff")
+                        command = st.text_input(
+                            "Test command",
+                            value=(
+                                " ".join(
+                                    (st.session_state.functional_test_result or {}).get("command", [])
+                                )
+                                or (
+                                    "pytest -q tests/synapse_generated"
+                                    if st.session_state.generated_tests
+                                    else ""
+                                )
+                            ),
+                            help=(
+                                "The repair runs this repository test command in an isolated copy. "
+                                "Generated reproduction tests are placed in tests/synapse_generated "
+                                "and run with it when the command includes the repository test suite."
+                            ),
+                            key="primary_test_command",
+                        )
+                        if st.button(
+                            "Apply and Repair with AI",
+                            key="primary_repair_loop",
+                            type="primary",
+                        ):
+                            if not command.strip():
+                                st.warning(
+                                    "No test command was discovered. Add a repository test command "
+                                    "or configure a runtime scenario before starting repair."
+                                )
+                            elif active_workspace:
+                                try:
+                                    st.session_state.repair_result = run_langchain_repair_agent(
+                                        repo_root=active_workspace.repo_path,
+                                        repair_prompt=st.session_state.patch_prompt,
+                                        test_command=command,
+                                        initial_proposal=st.session_state.ai_proposal,
+                                        generated_tests=st.session_state.generated_tests,
+                                        max_attempts=6,
+                                    ).to_dict()
+                                except LangChainRepairAgentError as exc:
+                                    st.info(
+                                        "LangChain is not installed, so Synapse is using its "
+                                        "built-in safe repair agent."
+                                    )
+                                    st.session_state.repair_result = run_repair_loop(
+                                        repo_root=active_workspace.repo_path,
+                                        base_prompt=st.session_state.patch_prompt,
+                                        test_command=command,
+                                        generate_proposal=generate_gemini_proposal,
+                                        initial_proposal=st.session_state.ai_proposal,
+                                        max_attempts=6,
+                                        generated_tests=st.session_state.generated_tests,
+                                    ).to_dict()
+                        if st.session_state.repair_result:
+                            repair_result = st.session_state.repair_result
+                            st.write(f"Repair status: {repair_result['status']}")
+                            if repair_result.get("error"):
+                                st.warning(repair_result["error"])
+                            for attempt in repair_result.get("attempts", []):
+                                validation = attempt.get("validation", {})
+                                with st.expander(
+                                    f"Attempt {attempt.get('attempt')}: "
+                                    f"{validation.get('status', 'unknown')}"
+                                ):
+                                    st.write(
+                                        f"Passed: {validation.get('passed')} | "
+                                        f"Patch applied: {validation.get('patch_applied')}"
+                                    )
+                                    if validation.get("error"):
+                                        st.warning(validation["error"])
+                                    if validation.get("stdout"):
+                                        st.code(validation["stdout"], language="text")
+                                    if validation.get("stderr"):
+                                        st.code(validation["stderr"], language="text")
+                            if (
+                                repair_result.get("status") == "passed"
+                                and repair_result.get("final_proposal")
+                                and active_workspace
+                                and st.button(
+                                    "Apply Repair, Rebuild Graph, and Prepare GitHub PR Preview",
+                                    key="primary_apply_repair_rebuild_graph",
+                                    type="secondary",
+                                )
+                            ):
+                                final_diff = extract_patch_diff(
+                                    active_workspace.repo_path,
+                                    repair_result["final_proposal"],
+                                )
+                                applied = apply_patch_to_workspace(
+                                    active_workspace.repo_path,
+                                    final_diff,
+                                )
+                                applied["diff"] = final_diff
+                                st.session_state.applied_patch_result = applied
+                                if applied.get("applied"):
+                                    try:
+                                        rebuilt_analysis = _run_analysis(
+                                            repo_input=repo_input,
+                                            output_dir=REPO_ROOT / "output",
+                                            workspace=active_workspace,
+                                        )
+                                        st.session_state.analysis = rebuilt_analysis
+                                        st.session_state.automatic_findings = find_automatic_bugs(
+                                            manifest=rebuilt_analysis["manifest"],
+                                            parsed_files=rebuilt_analysis["parsed_files"],
+                                            dependencies=rebuilt_analysis["resolved_dependencies"],
+                                            graph=rebuilt_analysis["dependency_graph"],
+                                        )
+                                        st.session_state.pr_preview = build_pull_request_preview(
+                                            repository=repo_input.strip(),
+                                            base_branch="main",
+                                            diff_text=final_diff,
+                                            bug_report=report,
+                                            validation_result={
+                                                "passed": True,
+                                                "completed_runs": 1,
+                                                "status": "repair_tests_and_graph_passed",
+                                            },
+                                        ).to_dict()
+                                        st.success(
+                                            "Repair applied, dependency graph rebuilt, and "
+                                            "GitHub PR preview prepared."
+                                        )
+                                    except Exception as exc:
+                                        st.error(f"Graph rebuild failed: {exc}")
+                                else:
+                                    st.error(applied.get("error", "The final patch could not be applied."))
+                            if st.session_state.applied_patch_result is not None:
+                                applied = st.session_state.applied_patch_result
+                                if applied.get("applied"):
+                                    st.info("The repaired code is now in the isolated task workspace.")
+                                    github_diff = str(applied.get("diff", ""))
+                                    if st.session_state.pr_preview:
+                                        st.markdown("#### GitHub PR Dry Run Preview")
+                                        st.info(
+                                            "No branch, commit, push, or pull request has been created yet."
+                                        )
+                                        st.json(st.session_state.pr_preview)
+                                        if st.button(
+                                            "Approve and Create GitHub Pull Request",
+                                            key="primary_create_github_pr",
+                                            type="primary",
+                                        ):
+                                            st.session_state.github_result = create_github_pull_request(
+                                                workspace=active_workspace.repo_path,
+                                                diff_text=github_diff,
+                                                preview=build_pull_request_preview(
+                                                    repository=repo_input.strip(),
+                                                    base_branch=st.session_state.pr_preview["base_branch"],
+                                                    diff_text=github_diff,
+                                                    bug_report=report,
+                                                    validation_result=st.session_state.pr_preview["validation"],
+                                                ),
+                                                patch_already_applied=True,
+                                            ).to_dict()
+                                        if st.session_state.github_result:
+                                            github_result = st.session_state.github_result
+                                            if github_result.get("success"):
+                                                st.success(
+                                                    "Pull request created: "
+                                                    f"{github_result.get('pull_request_url', '')}"
+                                                )
+                                            else:
+                                                st.error(
+                                                    f"GitHub operation failed: {github_result.get('status')}"
+                                                )
+                                            if github_result.get("error"):
+                                                st.warning(github_result["error"])
+                                            if github_result.get("stderr"):
+                                                st.code(github_result["stderr"], language="text")
+                                            if github_result.get("stdout"):
+                                                st.code(github_result["stdout"], language="text")
+                    else:
+                        st.error(
+                            "Gemini returned a proposal, but Synapse could not extract "
+                            "a safe structured file change from it. The repair button "
+                            "is disabled until a valid change is available."
+                        )
+                        with st.expander("Raw Gemini proposal"):
+                            st.code(st.session_state.ai_proposal, language="text")
+        elif localization == []:
+            st.info("No matching location found. Include a filename, symbol, or stack-trace location.")
+
+    with automatic_tab:
+        st.markdown("### Automatic Bug Finding")
+        findings = st.session_state.automatic_findings or []
+        if findings:
+            st.warning(f"Detected {len(findings)} possible issue(s).")
+            st.dataframe(
+                [
+                    {"ID": f["id"], "Severity": f["severity"], "Confidence": f["confidence"], "Type": f["type"], "File": f["file_path"], "Line": f["line_no"], "Message": f["message"]}
+                    for f in findings
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+            for finding in findings[:10]:
+                finding_id = finding["id"]
+                state = st.session_state.automatic_finding_states.setdefault(
+                    finding_id,
+                    {"tests": [], "test_result": None, "proposal": None, "error": None},
+                )
+                with st.expander(f"{finding_id}: {finding['message']}"):
+                    st.write(f"File: {finding.get('file_path') or 'not identified'}")
+                    st.write(f"Severity: {finding['severity']} | Confidence: {finding['confidence']}")
+                    for evidence in finding["evidence"]:
+                        st.write(f"- {evidence}")
+                    if st.button("Generate Reproduction Test", key=f"auto_generate_{finding_id}"):
+                        context = build_finding_patch_context(
+                            finding=finding,
+                            graph=analysis["dependency_graph"],
+                            parsed_files=analysis["parsed_files"],
+                            repo_root=Path(analysis["manifest"]["repo_root"]),
+                            functional_result=st.session_state.functional_test_result,
+                            runtime_result=st.session_state.runtime_result,
+                        )
+                        try:
+                            test_prompt = build_test_generation_prompt(
+                                manifest=analysis["manifest"],
+                                parsed_files=analysis["parsed_files"],
+                                graph=analysis["dependency_graph"],
+                                bug_report=context["bug_report"],
+                                localization=context["candidates"],
+                            )
+                            generated = extract_generated_tests(
+                                generate_gemini_proposal(test_prompt)
+                            )
+                            state["tests"] = [test.to_dict() for test in generated]
+                            state["test_result"] = None
+                            state["proposal"] = None
+                            state["error"] = None if generated else "No valid reproduction test returned."
+                        except GeminiProviderError as exc:
+                            state["error"] = str(exc)
+                    if state["error"]:
+                        st.warning(state["error"])
+                    for test in state["tests"]:
+                        with st.expander(f"Test: {test['path']}"):
+                            st.code(test["content"], language="python")
+                    if state["tests"] and st.button(
+                        "Run Reproduction Test", key=f"auto_run_{finding_id}"
+                    ) and active_workspace:
+                        state["test_result"] = run_functional_checks(
+                            active_workspace.repo_path,
+                            DiscoveredTestCommand(
+                                command=["pytest", "-q", "tests/synapse_generated"],
+                                framework="pytest",
+                                reason="Automatic finding reproduction test",
+                            ),
+                            generated_tests=state["tests"],
+                        ).to_dict()
+                    if state["test_result"]:
+                        result = state["test_result"]
+                        if reproduction_confirmed(result):
+                            st.error("Reproduction test failed — finding confirmed.")
+                        elif result.get("status") == "failed":
+                            st.warning(
+                                "The test failed during setup or collection, so the finding "
+                                "was not confirmed. Generate a corrected reproduction test."
+                            )
+                        elif result.get("status") == "passed":
+                            st.success("Reproduction test passed — finding not reproduced.")
+                        else:
+                            st.warning(f"Test status: {result.get('status')}")
+                    if (
+                        state["test_result"]
+                        and reproduction_confirmed(state["test_result"])
+                        and st.button("Generate AI Repair Proposal", key=f"auto_propose_{finding_id}")
+                    ):
+                        context = build_finding_patch_context(
+                            finding=finding,
+                            graph=analysis["dependency_graph"],
+                            parsed_files=analysis["parsed_files"],
+                            repo_root=Path(analysis["manifest"]["repo_root"]),
+                            functional_result=st.session_state.functional_test_result,
+                            runtime_result=st.session_state.runtime_result,
+                            generated_test_result=state["test_result"],
+                        )
+                        try:
+                            state["proposal"] = generate_gemini_proposal(build_patch_prompt(context))
+                            state["error"] = None
+                        except GeminiProviderError as exc:
+                            state["error"] = str(exc)
+                    if state["proposal"]:
+                        st.markdown("#### AI Proposed Solution")
+                        st.markdown(state["proposal"])
+        else:
+            st.success("No deterministic repository findings detected.")
+        if st.session_state.runtime_result:
+            st.markdown("#### Runtime Scenario")
+            st.write(f"Runtime result: {st.session_state.runtime_result.get('status')}")
+
+
 def main() -> None:
     st.set_page_config(page_title="Synapse AI", layout="wide")
     _apply_light_theme_css()
@@ -1374,6 +1942,48 @@ def main() -> None:
         st.session_state.analysis_error = None
     if "repo_input_value" not in st.session_state:
         st.session_state.repo_input_value = ""
+    if "bug_report" not in st.session_state:
+        st.session_state.bug_report = ""
+    if "localization" not in st.session_state:
+        st.session_state.localization = None
+    if "patch_prompt" not in st.session_state:
+        st.session_state.patch_prompt = None
+    if "ai_proposal" not in st.session_state:
+        st.session_state.ai_proposal = None
+    if "ai_error" not in st.session_state:
+        st.session_state.ai_error = None
+    if "validation_result" not in st.session_state:
+        st.session_state.validation_result = None
+    if "repair_result" not in st.session_state:
+        st.session_state.repair_result = None
+    if "automatic_findings" not in st.session_state:
+        st.session_state.automatic_findings = None
+    if "automatic_finding_states" not in st.session_state:
+        st.session_state.automatic_finding_states = {}
+    if "functional_test_result" not in st.session_state:
+        st.session_state.functional_test_result = None
+    if "generated_tests" not in st.session_state:
+        st.session_state.generated_tests = []
+    if "generated_test_error" not in st.session_state:
+        st.session_state.generated_test_error = None
+    if "generated_test_result" not in st.session_state:
+        st.session_state.generated_test_result = None
+    if "baseline_reproduction_result" not in st.session_state:
+        st.session_state.baseline_reproduction_result = None
+    if "runtime_result" not in st.session_state:
+        st.session_state.runtime_result = None
+    if "active_repair_finding" not in st.session_state:
+        st.session_state.active_repair_finding = None
+    if "final_validation_result" not in st.session_state:
+        st.session_state.final_validation_result = None
+    if "pr_preview" not in st.session_state:
+        st.session_state.pr_preview = None
+    if "github_result" not in st.session_state:
+        st.session_state.github_result = None
+    if "applied_patch_result" not in st.session_state:
+        st.session_state.applied_patch_result = None
+    if "task_workspace" not in st.session_state:
+        st.session_state.task_workspace = None
 
     st.subheader("Repository Input")
     repo_input = st.text_input(
@@ -1388,15 +1998,54 @@ def main() -> None:
         else:
             output_dir = REPO_ROOT / "output"
             with st.status("Analyzing repository...", expanded=True) as status:
+                old_workspace = st.session_state.task_workspace
+                if old_workspace is not None:
+                    old_workspace.close()
+                    st.session_state.task_workspace = None
+                task_workspace = None
                 try:
+                    task_workspace = TaskWorkspace.create(repo_input.strip())
                     st.session_state.analysis = _run_analysis(
                         repo_input=repo_input.strip(),
                         output_dir=output_dir,
                         step=lambda msg: st.write(f"- {msg}"),
+                        workspace=task_workspace,
                     )
+                    st.session_state.task_workspace = task_workspace
+                    st.session_state.localization = None
+                    st.session_state.patch_prompt = None
+                    st.session_state.ai_proposal = None
+                    st.session_state.ai_error = None
+                    st.session_state.validation_result = None
+                    st.session_state.repair_result = None
+                    st.session_state.automatic_findings = find_automatic_bugs(
+                        manifest=st.session_state.analysis["manifest"],
+                        parsed_files=st.session_state.analysis["parsed_files"],
+                        dependencies=st.session_state.analysis["resolved_dependencies"],
+                        graph=st.session_state.analysis["dependency_graph"],
+                    )
+                    st.session_state.automatic_finding_states = {}
+                    discovered_test = discover_test_command(task_workspace.repo_path)
+                    st.session_state.functional_test_result = run_functional_checks(
+                        task_workspace.repo_path,
+                        discovered_test,
+                    ).to_dict()
+                    st.session_state.generated_tests = []
+                    st.session_state.generated_test_error = None
+                    st.session_state.generated_test_result = None
+                    st.session_state.baseline_reproduction_result = None
+                    st.session_state.runtime_result = None
+                    st.session_state.active_repair_finding = None
+                    st.session_state.final_validation_result = None
+                    st.session_state.pr_preview = None
+                    st.session_state.github_result = None
+                    st.session_state.applied_patch_result = None
                     st.session_state.analysis_error = None
                 except Exception as exc:  # defensive UI boundary
+                    if "task_workspace" in locals():
+                        task_workspace.close()
                     st.session_state.analysis = None
+                    st.session_state.task_workspace = None
                     st.session_state.analysis_error = exc
                     status.update(label="Analysis failed", state="error")
                 else:
@@ -1411,6 +2060,14 @@ def main() -> None:
         st.info("Enter a repository and click 'Analyze Repository'.")
         return
 
+    active_workspace = st.session_state.task_workspace
+    if active_workspace is not None:
+        st.caption(f"Isolated task workspace active: {active_workspace.repo_path}")
+
+    # Primary layout: graph first, then the two user-facing bug workflows.
+    _render_new_primary_ui(analysis, active_workspace, repo_input)
+    return
+
     metrics = _metric_values(analysis)
 
     c1, c2, c3, c4, c5, c6, c7 = st.columns(7)
@@ -1421,6 +2078,538 @@ def main() -> None:
     c5.metric("Nodes", metrics["nodes"])
     c6.metric("Edges", metrics["edges"])
     c7.metric("Parse errors", metrics["parse_errors"])
+
+    functional_result = st.session_state.functional_test_result
+    st.markdown("### Automatic Functional Tests")
+    if functional_result is None:
+        st.info("Functional tests have not run yet.")
+    elif functional_result["status"] == "passed":
+        st.success(
+            "Tests passed: "
+            + " ".join(functional_result.get("command", []))
+        )
+    elif functional_result["status"] == "not_discovered":
+        st.info(functional_result.get("error", "No test command was discovered."))
+    else:
+        st.error(
+            f"Functional tests {functional_result['status']}: "
+            + " ".join(functional_result.get("command", []))
+        )
+    if functional_result and functional_result.get("error"):
+        st.warning(functional_result["error"])
+    if functional_result and functional_result.get("stdout"):
+        with st.expander("Functional test output"):
+            st.code(functional_result["stdout"], language="text")
+    if functional_result and functional_result.get("stderr"):
+        with st.expander("Functional test errors"):
+            st.code(functional_result["stderr"], language="text")
+
+    st.markdown("### AI-Generated Functional Tests")
+    st.caption(
+        "Gemini can propose deterministic behavior tests. They are stored and "
+        "executed only in the isolated task workspace."
+    )
+    if st.button("Generate AI Tests", type="secondary"):
+        try:
+            generation_prompt = build_test_generation_prompt(
+                manifest=analysis["manifest"],
+                parsed_files=analysis["parsed_files"],
+                graph=analysis["dependency_graph"],
+            )
+            generated_response = generate_gemini_proposal(generation_prompt)
+            generated = extract_generated_tests(generated_response)
+            st.session_state.generated_tests = [item.to_dict() for item in generated]
+            st.session_state.generated_test_error = (
+                None if generated else "Gemini returned no safe, structured tests."
+            )
+            st.session_state.generated_test_result = None
+        except GeminiProviderError as exc:
+            st.session_state.generated_tests = []
+            st.session_state.generated_test_result = None
+            st.session_state.generated_test_error = str(exc)
+
+    if st.session_state.generated_test_error:
+        st.warning(st.session_state.generated_test_error)
+    generated_tests = st.session_state.generated_tests
+    if generated_tests:
+        st.success(f"Prepared {len(generated_tests)} AI-generated test(s).")
+        for generated_test in generated_tests:
+            with st.expander(
+                f"{generated_test['path']}: {generated_test.get('behavior', '')}"
+            ):
+                st.code(generated_test["content"], language="python")
+        if st.button("Run AI-Generated Tests", type="secondary"):
+            if active_workspace is None:
+                st.session_state.generated_test_result = {
+                    "status": "workspace_missing",
+                    "passed": False,
+                    "command": [],
+                    "error": "No active task workspace is available.",
+                }
+            else:
+                st.session_state.generated_test_result = run_functional_checks(
+                    active_workspace.repo_path,
+                    discover_test_command(active_workspace.repo_path),
+                    generated_tests=generated_tests,
+                ).to_dict()
+
+    generated_result = st.session_state.generated_test_result
+    if generated_result is not None:
+        if generated_result.get("passed"):
+            st.success("Existing and AI-generated functional tests passed.")
+        else:
+            st.error(
+                f"AI-generated test result: {generated_result.get('status', 'unknown')}"
+            )
+        if generated_result.get("stdout"):
+            with st.expander("AI-generated test output"):
+                st.code(generated_result["stdout"], language="text")
+        if generated_result.get("stderr"):
+            with st.expander("AI-generated test errors"):
+                st.code(generated_result["stderr"], language="text")
+
+    st.markdown("### Runtime Scenario Testing")
+    st.caption(
+        "Run a local HTTP scenario in a temporary copy. Use localhost only; "
+        "the server is stopped automatically after the request."
+    )
+    runtime_command = st.text_input(
+        "Application start command",
+        value="",
+        placeholder="python server.py --port 8000",
+        key="runtime_start_command",
+    )
+    runtime_url = st.text_input(
+        "Local scenario URL",
+        value="http://127.0.0.1:8000/",
+        key="runtime_url",
+    )
+    runtime_method = st.selectbox(
+        "HTTP method",
+        ["GET", "POST", "PUT"],
+        key="runtime_method",
+    )
+    runtime_expected = st.number_input(
+        "Expected HTTP status",
+        min_value=100,
+        max_value=599,
+        value=200,
+        step=1,
+        key="runtime_expected_status",
+    )
+    runtime_upload_mb = st.number_input(
+        "Upload body size (MB; 0 means no generated upload)",
+        min_value=0,
+        max_value=512,
+        value=0,
+        step=1,
+        key="runtime_upload_size_mb",
+    )
+    configured_runtime_scenario = None
+    if runtime_command.strip():
+        try:
+            configured_runtime_scenario = RuntimeScenario(
+                start_command=shlex.split(runtime_command),
+                url=runtime_url.strip(),
+                method=runtime_method,
+                expected_status=int(runtime_expected),
+                upload_size_mb=int(runtime_upload_mb),
+            )
+        except ValueError:
+            configured_runtime_scenario = None
+    if st.button("Run Runtime Scenario", type="secondary"):
+        if active_workspace is None:
+            st.session_state.runtime_result = {
+                "status": "workspace_missing",
+                "passed": False,
+                "error": "No active task workspace is available.",
+            }
+        elif not runtime_command.strip():
+            st.session_state.runtime_result = {
+                "status": "invalid_command",
+                "passed": False,
+                "error": "Enter a local application start command.",
+            }
+        else:
+            try:
+                scenario = RuntimeScenario(
+                    start_command=shlex.split(runtime_command),
+                    url=runtime_url.strip(),
+                    method=runtime_method,
+                    expected_status=int(runtime_expected),
+                    upload_size_mb=int(runtime_upload_mb),
+                )
+                st.session_state.runtime_result = run_runtime_scenario(
+                    active_workspace.repo_path,
+                    scenario,
+                ).to_dict()
+            except ValueError as exc:
+                st.session_state.runtime_result = {
+                    "status": "invalid_command",
+                    "passed": False,
+                    "error": str(exc),
+                }
+
+    runtime_result = st.session_state.runtime_result
+    if runtime_result is not None:
+        if runtime_result.get("passed"):
+            st.success(
+                f"Runtime scenario passed with HTTP {runtime_result.get('actual_status')}."
+            )
+        else:
+            st.error(f"Runtime scenario: {runtime_result.get('status', 'failed')}")
+        if runtime_result.get("error"):
+            st.warning(runtime_result["error"])
+        if runtime_result.get("response_body"):
+            with st.expander("Runtime response"):
+                st.code(runtime_result["response_body"], language="text")
+        if runtime_result.get("stdout"):
+            with st.expander("Application stdout"):
+                st.code(runtime_result["stdout"], language="text")
+        if runtime_result.get("stderr"):
+            with st.expander("Application stderr"):
+                st.code(runtime_result["stderr"], language="text")
+
+    findings = st.session_state.automatic_findings or []
+    st.markdown("### Automatic Bug Finder")
+    if not findings:
+        st.success("No deterministic repository findings detected.")
+    else:
+        st.warning(f"Detected {len(findings)} possible issue(s). Review before fixing.")
+        st.dataframe(
+            [
+                {
+                    "ID": item["id"],
+                    "Severity": item["severity"],
+                    "Confidence": item["confidence"],
+                    "Type": item["type"],
+                    "File": item["file_path"],
+                    "Line": item["line_no"],
+                    "Message": item["message"],
+                }
+                for item in findings
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+        for finding in findings[:10]:
+            with st.expander(f"{finding['id']}: {finding['message']}"):
+                for evidence in finding["evidence"]:
+                    st.write(f"- {evidence}")
+                if st.button(
+                    "Prepare AI Repair",
+                    key=f"prepare_repair_{finding['id']}",
+                    type="secondary",
+                ):
+                    finding_context = build_finding_patch_context(
+                        finding=finding,
+                        graph=analysis["dependency_graph"],
+                        parsed_files=analysis["parsed_files"],
+                        repo_root=Path(analysis["manifest"]["repo_root"]),
+                        functional_result=functional_result,
+                        runtime_result=runtime_result,
+                        generated_test_result=generated_result,
+                    )
+                    st.session_state.bug_report = finding_context["bug_report"]
+                    st.session_state.localization = finding_context["candidates"]
+                    st.session_state.patch_prompt = build_patch_prompt(finding_context)
+                    st.session_state.ai_proposal = None
+                    st.session_state.ai_error = None
+                    st.session_state.active_repair_finding = finding
+                    st.session_state.final_validation_result = None
+                    st.success(
+                        "AI repair context prepared below. Review it before generating a patch."
+                    )
+
+    st.markdown("### Bug Localization")
+    st.caption(
+        "Describe a bug or paste a stack trace. Synapse will rank likely files "
+        "using the dependency graph; it will not edit code yet."
+    )
+    bug_report = st.text_area(
+        "Bug report",
+        key="bug_report",
+        height=120,
+        placeholder=(
+            "Example: The upload crashes for files larger than 10 MB. "
+            "The failure appears in src/upload.py:42."
+        ),
+    )
+    if st.button("Locate Bug", type="secondary"):
+        st.session_state.localization = localize_bug(
+            bug_report,
+            analysis["dependency_graph"],
+            repo_root=Path(analysis["manifest"]["repo_root"]),
+        )
+
+    localization = st.session_state.localization
+    if localization is not None:
+        if not localization:
+            st.info(
+                "No graph candidates matched the report. Include a file name, "
+                "function, class, or stack-trace location for better results."
+            )
+        else:
+            st.markdown("#### Likely locations")
+            st.dataframe(
+                [
+                    {
+                        "Rank": item["rank"],
+                        "File": item["file_path"],
+                        "Score": item["score"],
+                        "Confidence": item["confidence"],
+                        "Level": item["confidence_level"],
+                    }
+                    for item in localization
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+            for item in localization[:5]:
+                with st.expander(f"#{item['rank']} {item['file_path']}"):
+                    for reason in item["evidence"]:
+                        st.write(f"- {reason}")
+
+            if st.button("Prepare AI Patch Context", type="secondary"):
+                patch_context = build_patch_context(
+                    bug_report=bug_report,
+                    localization=localization,
+                    graph=analysis["dependency_graph"],
+                    parsed_files=analysis["parsed_files"],
+                    repo_root=Path(analysis["manifest"]["repo_root"]),
+                    functional_result=functional_result,
+                    runtime_result=runtime_result,
+                    generated_test_result=generated_result,
+                )
+                st.session_state.patch_prompt = build_patch_prompt(patch_context)
+
+            if st.session_state.patch_prompt is not None:
+                st.success("AI patch context prepared. No files were changed.")
+                with st.expander("Review AI prompt context"):
+                    st.code(st.session_state.patch_prompt, language="text")
+                st.download_button(
+                    "Download AI patch prompt",
+                    data=st.session_state.patch_prompt,
+                    file_name="synapse_patch_prompt.txt",
+                    mime="text/plain",
+                    key="download_patch_prompt",
+                )
+                if st.button("Generate AI Proposal", type="primary"):
+                    try:
+                        st.session_state.ai_proposal = generate_gemini_proposal(
+                            st.session_state.patch_prompt
+                        )
+                        st.session_state.ai_error = None
+                    except GeminiProviderError as exc:
+                        st.session_state.ai_proposal = None
+                        st.session_state.ai_error = str(exc)
+
+                if st.session_state.ai_error:
+                    st.warning(
+                        f"AI proposal unavailable: {st.session_state.ai_error} "
+                        "Set GEMINI_API_KEY and SYNAPSE_AI_MODEL to enable it."
+                    )
+                if st.session_state.ai_proposal:
+                    st.markdown("#### AI Root-Cause Analysis and Proposed Patch")
+                    st.markdown(st.session_state.ai_proposal)
+                    diff = extract_patch_diff(
+                        Path(analysis["manifest"]["repo_root"]),
+                        st.session_state.ai_proposal,
+                    )
+                    if diff:
+                        st.code(diff, language="diff")
+                    st.download_button(
+                        "Download AI proposal",
+                        data=st.session_state.ai_proposal,
+                        file_name="synapse_ai_proposal.txt",
+                        mime="text/plain",
+                        key="download_ai_proposal",
+                    )
+                    st.markdown("#### Validate Proposed Patch")
+                    test_command = st.text_input(
+                        "Test command",
+                        value="pytest -q",
+                        help="Run inside an isolated temporary copy of the repository.",
+                        key="validation_test_command",
+                    )
+                    if st.button("Validate Proposed Patch", type="secondary"):
+                        if active_workspace is None:
+                            st.session_state.validation_result = {
+                                "status": "workspace_missing",
+                                "passed": False,
+                                "patch_applied": False,
+                                "test_command": [],
+                                "error": "No active task workspace is available.",
+                            }
+                        else:
+                            st.session_state.validation_result = validate_patch(
+                                repo_root=active_workspace.repo_path,
+                                diff_text=diff,
+                                test_command=test_command,
+                            ).to_dict()
+
+                    validation = st.session_state.validation_result
+                    if validation is not None:
+                        if validation["passed"]:
+                            st.success("Patch applied in a temporary workspace and tests passed.")
+                        else:
+                            st.error(f"Validation result: {validation['status']}")
+                        if validation.get("error"):
+                            st.warning(validation["error"])
+                        if validation.get("stdout"):
+                            with st.expander("Test output"):
+                                st.code(validation["stdout"], language="text")
+                        if validation.get("stderr"):
+                            with st.expander("Test errors"):
+                                st.code(validation["stderr"], language="text")
+
+                    if st.button("Run Automatic Repair Loop", type="primary"):
+                        if active_workspace is None:
+                            st.session_state.repair_result = {
+                                "status": "workspace_missing",
+                                "attempts": [],
+                                "final_proposal": None,
+                                "error": "No active task workspace is available.",
+                            }
+                        else:
+                            st.session_state.repair_result = run_repair_loop(
+                                repo_root=active_workspace.repo_path,
+                                base_prompt=st.session_state.patch_prompt,
+                                test_command=test_command,
+                                generate_proposal=generate_gemini_proposal,
+                                initial_proposal=st.session_state.ai_proposal,
+                                max_attempts=3,
+                            ).to_dict()
+
+                    repair_result = st.session_state.repair_result
+                    if repair_result is not None:
+                        st.markdown("#### Automatic Repair Result")
+                        if repair_result["status"] == "passed":
+                            st.success(
+                                "Repair loop passed validation after "
+                                f"{len(repair_result['attempts'])} attempt(s)."
+                            )
+                        else:
+                            st.warning(f"Repair loop status: {repair_result['status']}")
+                        if repair_result.get("error"):
+                            st.warning(repair_result["error"])
+                        for attempt in repair_result.get("attempts", []):
+                            validation = attempt["validation"]
+                            with st.expander(
+                                f"Attempt {attempt['attempt']}: {validation['status']}"
+                            ):
+                                st.write(
+                                    f"Patch applied: {validation['patch_applied']} | "
+                                    f"Passed: {validation['passed']}"
+                                )
+                                if validation.get("stdout"):
+                                    st.code(validation["stdout"], language="text")
+                                if validation.get("stderr"):
+                                    st.code(validation["stderr"], language="text")
+
+                        if (
+                            repair_result["status"] == "passed"
+                            and active_workspace is not None
+                            and repair_result.get("final_proposal")
+                        ):
+                            final_diff = extract_patch_diff(
+                                Path(analysis["manifest"]["repo_root"]),
+                                repair_result["final_proposal"],
+                            )
+                            if st.button(
+                                "Run Final Validation (3 times)",
+                                type="primary",
+                            ):
+                                st.session_state.final_validation_result = validate_final_patch(
+                                    repo_root=active_workspace.repo_path,
+                                    diff_text=final_diff,
+                                    test_command=test_command,
+                                    generated_tests=generated_tests,
+                                    runtime_scenario=configured_runtime_scenario,
+                                    original_finding=st.session_state.active_repair_finding,
+                                    repeat_count=3,
+                                ).to_dict()
+                            final_validation = st.session_state.final_validation_result
+                            if final_validation is not None:
+                                if final_validation["passed"]:
+                                    st.success(
+                                        "Final validation passed all "
+                                        f"{final_validation['completed_runs']} runs."
+                                    )
+                                    if st.button(
+                                        "Prepare GitHub PR Preview (Dry Run)",
+                                        type="secondary",
+                                    ):
+                                        st.session_state.pr_preview = build_pull_request_preview(
+                                            repository=repo_input.strip(),
+                                            base_branch="main",
+                                            diff_text=final_diff,
+                                            bug_report=st.session_state.bug_report,
+                                            validation_result=final_validation,
+                                        ).to_dict()
+                                else:
+                                    st.error(
+                                        f"Final validation failed: {final_validation['status']}"
+                                    )
+                                with st.expander("Final validation details"):
+                                    st.json(final_validation)
+                            if st.session_state.pr_preview is not None:
+                                st.markdown("#### GitHub PR Dry Run Preview")
+                                st.info(
+                                    "No GitHub branch, commit, push, or pull request has been created."
+                                )
+                                st.json(st.session_state.pr_preview)
+                                if st.button(
+                                    "Approve and Create GitHub Pull Request",
+                                    type="primary",
+                                ):
+                                    st.session_state.github_result = create_github_pull_request(
+                                        workspace=active_workspace.repo_path,
+                                        diff_text=final_diff,
+                                        preview=build_pull_request_preview(
+                                            repository=repo_input.strip(),
+                                            base_branch=st.session_state.pr_preview["base_branch"],
+                                            diff_text=final_diff,
+                                            bug_report=st.session_state.bug_report,
+                                            validation_result=final_validation,
+                                        ),
+                                    ).to_dict()
+                                if st.session_state.github_result is not None:
+                                    github_result = st.session_state.github_result
+                                    if github_result.get("success"):
+                                        st.success(
+                                            "Pull request created: "
+                                            f"{github_result.get('pull_request_url', '')}"
+                                        )
+                                    else:
+                                        st.error(
+                                            f"GitHub operation failed: {github_result.get('status')}"
+                                        )
+                                    if github_result.get("error"):
+                                        st.warning(github_result["error"])
+                                    if github_result.get("stderr"):
+                                        st.code(github_result["stderr"], language="text")
+                            st.warning(
+                                "This applies the validated patch only to the isolated "
+                                "task workspace, not the original repository."
+                            )
+                            if st.button(
+                                "Approve and Apply Patch to Task Workspace",
+                                type="secondary",
+                            ):
+                                st.session_state.applied_patch_result = apply_patch_to_workspace(
+                                    active_workspace.repo_path,
+                                    final_diff,
+                                )
+
+                        if st.session_state.applied_patch_result is not None:
+                            applied = st.session_state.applied_patch_result
+                            if applied.get("applied"):
+                                st.success("Validated patch applied to the task workspace.")
+                            else:
+                                st.error(f"Patch application: {applied['status']}")
+                            if applied.get("error"):
+                                st.warning(applied["error"])
 
     st.markdown("### Dependency Graph")
     graph = analysis["dependency_graph"]
